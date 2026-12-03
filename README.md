@@ -1,6 +1,6 @@
 # Scout
 
-> Current version: **v0.2.0**; required Strata release **v0.1.4**.
+> Current version: **v0.2.1**; required Strata release **v0.1.4**.
 
 Scout is a continuous local-network discovery and observation library for ESP32.
 
@@ -26,7 +26,7 @@ Scout discovers devices on directly connected IPv4 networks, keeps a bounded MAC
 
 ## Install
 
-Scout `0.2.0` requires Strata `v0.1.4`, C++20, and Arduino ESP32 core `3.3.9`. PlatformIO builds use the pinned PIOArduino platform below.
+Scout `0.2.1` requires Strata `v0.1.4`, C++20, and Arduino ESP32 core `3.3.9`. PlatformIO builds use the pinned PIOArduino platform below.
 
 ### PlatformIO
 
@@ -43,7 +43,7 @@ board = esp32dev
 framework = arduino
 
 lib_deps =
-  https://github.com/ZekStack/scout.git#v0.2.0
+  https://github.com/ZekStack/scout.git#v0.2.1
   https://github.com/ZekStack/strata.git#v0.1.4
 
 build_flags =
@@ -354,7 +354,7 @@ CI runs the host suite with address and undefined-behavior sanitizers before the
 | Memory policy | `PreferExternal` by default for Scout-owned movable storage and task stack |
 | Dependencies  | Strata `v0.1.4` compatibility fix                                          |
 | Exceptions    | Not used for Scout public error handling                                   |
-| Status        | `0.2.0`                                                                    |
+| Status        | `0.2.1`                                                                    |
 
 ## License
 
