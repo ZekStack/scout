@@ -958,8 +958,7 @@ uint16_t echoChecksum(const uint8_t *bytes, size_t length) {
 bool isMatchingEchoReply(
     const uint8_t *packet, size_t length, const uint8_t (&request)[IcmpEchoPacketSize]
 ) {
-	if (length < Ipv4MinHeaderSize || (packet[0] >> 4U) != 4 ||
-	    packet[9] != IPPROTO_ICMP) {
+	if (length < Ipv4MinHeaderSize || (packet[0] >> 4U) != 4 || packet[9] != IPPROTO_ICMP) {
 		return false;
 	}
 	const size_t headerLength = (packet[0] & 0x0FU) * 4U;
@@ -967,8 +966,7 @@ bool isMatchingEchoReply(
 		return false;
 	}
 	const uint8_t *echo = packet + headerLength;
-	return echo[0] == IcmpEchoReply && echo[1] == 0 &&
-	       std::memcmp(echo + 4, request + 4, 4) == 0 &&
+	return echo[0] == IcmpEchoReply && echo[1] == 0 && std::memcmp(echo + 4, request + 4, 4) == 0 &&
 	       echoChecksum(echo, IcmpEchoPacketSize) == 0;
 }
 
@@ -1007,9 +1005,8 @@ class IcmpProbeSocket {
 		return true;
 	}
 
-	SocketIoStatus probe(
-	    uint32_t ipv4, uint64_t deadlineMs, const ProviderRunControl *control
-	) const {
+	SocketIoStatus
+	probe(uint32_t ipv4, uint64_t deadlineMs, const ProviderRunControl *control) const {
 		if (providerShouldStop(control) || providerNowMs() >= deadlineMs) {
 			return SocketIoStatus::Timeout;
 		}
@@ -1035,8 +1032,12 @@ class IcmpProbeSocket {
 		target.sin_family = AF_INET;
 		target.sin_addr.s_addr = ipv4;
 		const ssize_t sent = sendto(
-		    fd, request, sizeof(request), 0,
-		    reinterpret_cast<const sockaddr *>(&target), sizeof(target)
+		    fd,
+		    request,
+		    sizeof(request),
+		    0,
+		    reinterpret_cast<const sockaddr *>(&target),
+		    sizeof(target)
 		);
 		if (sent != static_cast<ssize_t>(sizeof(request))) {
 			return SocketIoStatus::Error;
@@ -1044,9 +1045,8 @@ class IcmpProbeSocket {
 
 		uint8_t packet[Ipv4MaxHeaderSize + IcmpEchoPacketSize + 1];
 		while (!providerShouldStop(control) && providerNowMs() < deadlineMs) {
-			const auto readiness = waitSocketReady(
-			    fd, false, std::min(deadlineMs, providerNowMs() + SocketPollMs)
-			);
+			const auto readiness =
+			    waitSocketReady(fd, false, std::min(deadlineMs, providerNowMs() + SocketPollMs));
 			if (readiness == SocketIoStatus::Error) {
 				return readiness;
 			}
@@ -1060,8 +1060,12 @@ class IcmpProbeSocket {
 			sockaddr_in sender{};
 			socklen_t senderLength = sizeof(sender);
 			const ssize_t received = recvfrom(
-			    fd, packet, sizeof(packet), 0,
-			    reinterpret_cast<sockaddr *>(&sender), &senderLength
+			    fd,
+			    packet,
+			    sizeof(packet),
+			    0,
+			    reinterpret_cast<sockaddr *>(&sender),
+			    &senderLength
 			);
 			if (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
 				return SocketIoStatus::Error;
