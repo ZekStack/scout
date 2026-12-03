@@ -446,6 +446,7 @@ struct ScoutIcmpConfig {
 	bool enabled = true;
 	uint32_t intervalMs = 60U * 1000U;
 	uint32_t timeoutMs = 150;
+	// Both task settings are retained for source compatibility. ICMP uses the Scout worker.
 	uint32_t taskStackBytes = 3072;
 	UBaseType_t taskPriority = 1;
 	size_t maxTargetsPerRun = 16;

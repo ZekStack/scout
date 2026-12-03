@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <net/if.h>
 #include <strings.h>
 
 #include <esp_netif.h>
@@ -24,13 +25,6 @@
 #define SCOUT_HAS_MDNS 1
 #else
 #define SCOUT_HAS_MDNS 0
-#endif
-
-#if __has_include(<ping/ping_sock.h>)
-#include <ping/ping_sock.h>
-#define SCOUT_HAS_PING 1
-#else
-#define SCOUT_HAS_PING 0
 #endif
 
 namespace scout_internal {
@@ -638,30 +632,6 @@ void maybeSetPersistentField(
 	}
 }
 
-#if SCOUT_HAS_PING
-struct PingContext {
-	std::atomic<bool> done{false};
-	std::atomic<bool> replied{false};
-};
-
-void onPingSuccess(esp_ping_handle_t, void *args) {
-	auto *context = static_cast<PingContext *>(args);
-	if (context != nullptr) {
-		context->replied.store(true, std::memory_order_release);
-	}
-}
-
-void onPingTimeout(esp_ping_handle_t, void *) {
-}
-
-void onPingEnd(esp_ping_handle_t, void *args) {
-	auto *context = static_cast<PingContext *>(args);
-	if (context != nullptr) {
-		context->done.store(true, std::memory_order_release);
-	}
-}
-#endif
-
 bool addServiceType(
     MdnsServiceType *types, size_t &count, size_t capacity, const char *service, const char *proto
 ) {
@@ -959,6 +929,163 @@ bool setNonBlocking(int fd) {
 	const int flags = fcntl(fd, F_GETFL, 0);
 	return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
+
+constexpr size_t IcmpEchoHeaderSize = 8;
+constexpr size_t IcmpEchoPayloadSize = 64;
+constexpr size_t IcmpEchoPacketSize = IcmpEchoHeaderSize + IcmpEchoPayloadSize;
+constexpr size_t Ipv4MinHeaderSize = 20;
+constexpr size_t Ipv4MaxHeaderSize = 60;
+constexpr uint8_t IcmpEchoRequest = 8;
+constexpr uint8_t IcmpEchoReply = 0;
+
+// The identifier and sequence together distinguish echoes in flight across Scout instances.
+std::atomic<uint32_t> nextEchoToken{1};
+
+uint16_t echoChecksum(const uint8_t *bytes, size_t length) {
+	uint32_t sum = 0;
+	for (size_t offset = 0; offset + 1 < length; offset += 2) {
+		sum += (static_cast<uint16_t>(bytes[offset]) << 8U) | bytes[offset + 1];
+	}
+	if ((length & 1U) != 0) {
+		sum += static_cast<uint16_t>(bytes[length - 1]) << 8U;
+	}
+	while ((sum >> 16U) != 0) {
+		sum = (sum & 0xFFFFU) + (sum >> 16U);
+	}
+	return static_cast<uint16_t>(~sum);
+}
+
+bool isMatchingEchoReply(
+    const uint8_t *packet, size_t length, const uint8_t (&request)[IcmpEchoPacketSize]
+) {
+	if (length < Ipv4MinHeaderSize || (packet[0] >> 4U) != 4 ||
+	    packet[9] != IPPROTO_ICMP) {
+		return false;
+	}
+	const size_t headerLength = (packet[0] & 0x0FU) * 4U;
+	if (headerLength < Ipv4MinHeaderSize || length != headerLength + IcmpEchoPacketSize) {
+		return false;
+	}
+	const uint8_t *echo = packet + headerLength;
+	return echo[0] == IcmpEchoReply && echo[1] == 0 &&
+	       std::memcmp(echo + 4, request + 4, 4) == 0 &&
+	       echoChecksum(echo, IcmpEchoPacketSize) == 0;
+}
+
+class IcmpProbeSocket {
+  public:
+	IcmpProbeSocket() = default;
+	IcmpProbeSocket(const IcmpProbeSocket &) = delete;
+	IcmpProbeSocket &operator=(const IcmpProbeSocket &) = delete;
+
+	~IcmpProbeSocket() {
+		reset();
+	}
+
+	bool openFor(uint32_t interfaceIndex) {
+		if (fd >= 0 && boundInterface == interfaceIndex) {
+			return true;
+		}
+		reset();
+		fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+		if (fd < 0) {
+			return false;
+		}
+		if (!setNonBlocking(fd)) {
+			reset();
+			return false;
+		}
+		if (interfaceIndex != 0) {
+			struct ifreq iface{};
+			if (if_indextoname(interfaceIndex, iface.ifr_name) == nullptr ||
+			    setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &iface, sizeof(iface)) != 0) {
+				reset();
+				return false;
+			}
+		}
+		boundInterface = interfaceIndex;
+		return true;
+	}
+
+	SocketIoStatus probe(
+	    uint32_t ipv4, uint64_t deadlineMs, const ProviderRunControl *control
+	) const {
+		if (providerShouldStop(control) || providerNowMs() >= deadlineMs) {
+			return SocketIoStatus::Timeout;
+		}
+		const uint32_t token = nextEchoToken.fetch_add(1, std::memory_order_relaxed);
+		uint8_t request[IcmpEchoPacketSize] = {
+		    IcmpEchoRequest,
+		    0,
+		    0,
+		    0,
+		    static_cast<uint8_t>(token >> 24U),
+		    static_cast<uint8_t>(token >> 16U),
+		    static_cast<uint8_t>(token >> 8U),
+		    static_cast<uint8_t>(token),
+		};
+		for (size_t index = 0; index < IcmpEchoPayloadSize; ++index) {
+			request[IcmpEchoHeaderSize + index] = static_cast<uint8_t>('A' + index);
+		}
+		const uint16_t checksum = echoChecksum(request, sizeof(request));
+		request[2] = static_cast<uint8_t>(checksum >> 8U);
+		request[3] = static_cast<uint8_t>(checksum);
+
+		sockaddr_in target{};
+		target.sin_family = AF_INET;
+		target.sin_addr.s_addr = ipv4;
+		const ssize_t sent = sendto(
+		    fd, request, sizeof(request), 0,
+		    reinterpret_cast<const sockaddr *>(&target), sizeof(target)
+		);
+		if (sent != static_cast<ssize_t>(sizeof(request))) {
+			return SocketIoStatus::Error;
+		}
+
+		uint8_t packet[Ipv4MaxHeaderSize + IcmpEchoPacketSize + 1];
+		while (!providerShouldStop(control) && providerNowMs() < deadlineMs) {
+			const auto readiness = waitSocketReady(
+			    fd, false, std::min(deadlineMs, providerNowMs() + SocketPollMs)
+			);
+			if (readiness == SocketIoStatus::Error) {
+				return readiness;
+			}
+			if (readiness == SocketIoStatus::Timeout) {
+				continue;
+			}
+			if (providerShouldStop(control) || providerNowMs() >= deadlineMs) {
+				break;
+			}
+
+			sockaddr_in sender{};
+			socklen_t senderLength = sizeof(sender);
+			const ssize_t received = recvfrom(
+			    fd, packet, sizeof(packet), 0,
+			    reinterpret_cast<sockaddr *>(&sender), &senderLength
+			);
+			if (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+				return SocketIoStatus::Error;
+			}
+			if (received > 0 && senderLength >= sizeof(sender) && sender.sin_family == AF_INET &&
+			    sender.sin_addr.s_addr == ipv4 &&
+			    isMatchingEchoReply(packet, static_cast<size_t>(received), request)) {
+				return SocketIoStatus::Ok;
+			}
+		}
+		return SocketIoStatus::Timeout;
+	}
+
+  private:
+	void reset() {
+		if (fd >= 0) {
+			close(fd);
+			fd = -1;
+		}
+	}
+
+	int fd = -1;
+	uint32_t boundInterface = 0;
+};
 
 SocketIoStatus sendAll(int fd, const char *data, size_t length, uint64_t deadlineMs) {
 	size_t sent = 0;
@@ -1400,67 +1527,31 @@ ProviderRunStats runIcmpProvider(
 		recordProviderStop(stats, control);
 		return stats;
 	}
-#if SCOUT_HAS_PING
 	const size_t limit = std::min({MaxProviderTargetsPerRun, config.maxTargetsPerRun, targetCount});
 	stats.plannedUnits = limit;
+	IcmpProbeSocket probes;
 	size_t processedCount = 0;
 	for (; processedCount < limit; ++processedCount) {
-		if (providerShouldStop(control)) {
-			recordProviderStop(stats, control);
+		const uint32_t pingTimeout = providerRemainingMs(control, config.timeoutMs);
+		if (pingTimeout == 0 || providerShouldStop(control)) {
 			break;
 		}
 		const size_t index = (cursor + processedCount) % targetCount;
 		const auto &target = targets[index];
-
-		PingContext pingContext{};
-		esp_ping_config_t pingConfig = ESP_PING_DEFAULT_CONFIG();
-		pingConfig.count = 1;
-		pingConfig.interval_ms = 0;
-		const uint32_t pingTimeout = providerRemainingMs(control, config.timeoutMs);
-		if (pingTimeout == 0) {
-			recordProviderStop(stats, control);
+		stats.workUnits++;
+		if (!probes.openFor(target.interfaceIndex)) {
+			stats.errors++;
+			// Retry on the next run instead of repeatedly allocating sockets under pressure.
+			processedCount++;
 			break;
 		}
-		stats.workUnits++;
-		pingConfig.timeout_ms = pingTimeout;
-		pingConfig.task_stack_size = config.taskStackBytes;
-		pingConfig.task_prio = config.taskPriority;
-		pingConfig.interface = target.interfaceIndex;
-		ip_addr_set_ip4_u32(&pingConfig.target_addr, target.ipv4.value);
-
-		esp_ping_callbacks_t callbacks{};
-		callbacks.on_ping_success = onPingSuccess;
-		callbacks.on_ping_timeout = onPingTimeout;
-		callbacks.on_ping_end = onPingEnd;
-		callbacks.cb_args = &pingContext;
-
-		esp_ping_handle_t handle = nullptr;
-		if (esp_ping_new_session(&pingConfig, &callbacks, &handle) != ESP_OK || handle == nullptr) {
-			stats.errors++;
-			continue;
-		}
-		if (esp_ping_start(handle) != ESP_OK) {
-			esp_ping_delete_session(handle);
+		const auto status = probes.probe(target.ipv4.value, providerNowMs() + pingTimeout, control);
+		if (status == SocketIoStatus::Error) {
 			stats.errors++;
 			continue;
 		}
 
-		uint64_t deadline = providerNowMs() + static_cast<uint64_t>(pingTimeout) + 250U;
-		if (control != nullptr && control->deadlineMs != UINT64_MAX) {
-			deadline = std::min(deadline, control->deadlineMs);
-		}
-		while (!pingContext.done.load(std::memory_order_acquire) && providerNowMs() < deadline &&
-		       !providerShouldStop(control)) {
-			vTaskDelay(pdMS_TO_TICKS(5));
-		}
-		const bool sessionTimedOut = !pingContext.done.load(std::memory_order_acquire);
-		if (sessionTimedOut) {
-			esp_ping_stop(handle);
-		}
-		const bool replied = pingContext.replied.load(std::memory_order_acquire);
-		esp_ping_delete_session(handle);
-
-		if (replied) {
+		if (status == SocketIoStatus::Ok) {
 			EnrichmentObservation observation{};
 			observation.source = ScoutObservationSource::Icmp;
 			observation.ipv4 = target.ipv4;
@@ -1475,7 +1566,6 @@ ProviderRunStats runIcmpProvider(
 			stats.observations++;
 			stats.confirmedObservations++;
 		} else {
-			(void)sessionTimedOut;
 			stats.timeouts++;
 		}
 	}
@@ -1483,12 +1573,6 @@ ProviderRunStats runIcmpProvider(
 		recordProviderStop(stats, control);
 	}
 	cursor = (cursor + processedCount) % targetCount;
-#else
-	(void)cursor;
-	(void)config;
-	(void)context;
-	stats.errors = 1;
-#endif
 	return stats;
 }
 

@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <map>
+#include <net/if.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +25,7 @@ namespace {
 enum class Scenario {
 	None,
 	Nbns,
+	Icmp,
 	MdnsHostname,
 	SsdpUnrelated,
 	SsdpConflict,
@@ -46,6 +48,9 @@ std::map<int, std::vector<uint8_t>> sentUdpPayloads;
 std::map<int, uint32_t> mdnsTargetAddresses;
 std::vector<uint32_t> mdnsQueriedAddresses;
 int streamSocketCount = 0;
+int rawSocketCount = 0;
+int rawBindCount = 0;
+int rawReplyCount = 0;
 uint32_t lastStreamBind = 0;
 uint32_t receiveDelayMs = 2;
 uint32_t ssdpDatagramDelayMs = 0;
@@ -97,6 +102,9 @@ void resetHarness(Scenario nextScenario) {
 	mdnsTargetAddresses.clear();
 	mdnsQueriedAddresses.clear();
 	streamSocketCount = 0;
+	rawSocketCount = 0;
+	rawBindCount = 0;
+	rawReplyCount = 0;
 	lastStreamBind = 0;
 	receiveDelayMs = 2;
 	ssdpDatagramDelayMs = 0;
@@ -836,6 +844,32 @@ void testSsdpDescriptionBudgetSurvivesContinuation() {
 	assert(streamSocketCount == 1);
 }
 
+void testIcmpReusesSocketAndRejectsMismatchedReplies() {
+	resetHarness(Scenario::Icmp);
+	const unsigned loopback = if_nametoindex("lo");
+	assert(loopback > 0 && loopback <= UINT8_MAX);
+	const auto interfaceIndex = static_cast<uint8_t>(loopback);
+	const scout_internal::ProviderTarget targets[] = {
+	    makeTarget("ETH_DEF", interfaceIndex, "192.168.1.40", 1),
+	    makeTarget("ETH_DEF", interfaceIndex, "192.168.1.41", 2),
+	    makeTarget("WIFI_STA_DEF", 0, "192.168.2.42", 3),
+	};
+	ScoutIcmpConfig config{};
+	config.enabled = true;
+	config.timeoutMs = 100;
+	size_t cursor = 0;
+	const auto result = scout_internal::runIcmpProvider(
+	    targets, 3, cursor, config, &captureObservation, nullptr, nullptr
+	);
+	assert(result.confirmedObservations == 3 && result.errors == 0 && result.timeouts == 0);
+	assert(rawSocketCount == 2 && rawBindCount == 1 && rawReplyCount == 6);
+	assert(observations.size() == 3);
+	for (size_t index = 0; index < observations.size(); ++index) {
+		assert(observations[index].ipv4.value == targets[index].ipv4.value);
+		assert(observations[index].interfaceIndex == targets[index].interfaceIndex);
+	}
+}
+
 } // namespace
 
 int scout_test_socket(int, int type, int) {
@@ -843,11 +877,16 @@ int scout_test_socket(int, int type, int) {
 	socketTypes[fd] = type;
 	if (type == SOCK_STREAM) {
 		streamSocketCount++;
+	} else if (type == SOCK_RAW) {
+		rawSocketCount++;
 	}
 	return fd;
 }
 
-int scout_test_setsockopt(int, int, int, const void *, socklen_t) {
+int scout_test_setsockopt(int fd, int level, int option, const void *, socklen_t) {
+	if (socketTypes[fd] == SOCK_RAW && level == SOL_SOCKET && option == SO_BINDTODEVICE) {
+		rawBindCount++;
+	}
 	return 0;
 }
 
@@ -873,6 +912,12 @@ ssize_t scout_test_sendto(
 		const auto *ipv4Destination = reinterpret_cast<const sockaddr_in *>(destination);
 		lastUdpDestination = ipv4Destination->sin_addr.s_addr;
 		lastUdpDestinationPort = ntohs(ipv4Destination->sin_port);
+		if (scenario == Scenario::Icmp) {
+			const auto *bytes = static_cast<const uint8_t *>(data);
+			assert(length == 72 && bytes[0] == 8);
+			sentUdpPayloads[fd] = std::vector<uint8_t>(bytes, bytes + length);
+			datagramDelivered[fd] = false;
+		}
 		if (scenario == Scenario::MdnsHostname && lastUdpDestinationPort == 5353 &&
 		    data != nullptr) {
 			const auto *bytes = static_cast<const uint8_t *>(data);
@@ -893,6 +938,33 @@ ssize_t scout_test_recvfrom(
     sockaddr *source,
     socklen_t *sourceLength
 ) {
+	if (scenario == Scenario::Icmp) {
+		uint8_t packet[92]{};
+		packet[0] = 0x45;
+		packet[9] = IPPROTO_ICMP;
+		const auto &request = sentUdpPayloads.at(fd);
+		std::memcpy(packet + 24, request.data() + 4, request.size() - 4);
+		if (!datagramDelivered[fd]) {
+			packet[27] ^= 0x01;
+			datagramDelivered[fd] = true;
+		}
+		uint32_t sum = 0;
+		for (size_t offset = 24; offset < sizeof(packet); offset += 2) {
+			sum += (packet[offset] << 8U) | packet[offset + 1];
+		}
+		while ((sum >> 16U) != 0) sum = (sum & 0xFFFFU) + (sum >> 16U);
+		const uint16_t checksum = static_cast<uint16_t>(~sum);
+		packet[22] = static_cast<uint8_t>(checksum >> 8U);
+		packet[23] = static_cast<uint8_t>(checksum);
+		assert(length >= sizeof(packet));
+		std::memcpy(buffer, packet, sizeof(packet));
+		auto *sender = reinterpret_cast<sockaddr_in *>(source);
+		sender->sin_family = AF_INET;
+		sender->sin_addr.s_addr = lastUdpDestination;
+		*sourceLength = sizeof(sockaddr_in);
+		rawReplyCount++;
+		return sizeof(packet);
+	}
 	if (scenario == Scenario::MdnsHostname) {
 		if (mdnsForceTimeout) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(receiveDelayMs));
@@ -1090,6 +1162,7 @@ esp_err_t collectInterfaces(
 } // namespace scout_internal
 
 int main() {
+	testIcmpReusesSocketAndRejectsMismatchedReplies();
 	testNbnsRetriesBudgetInterruptedBatch();
 	testNbnsResponseConfirmsTarget();
 	testMdnsEnumerationResumesIntoServiceQuery();

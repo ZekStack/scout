@@ -1,6 +1,6 @@
 {
   "name": "Scout",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Continuous local-network discovery and observation library for ESP32.",
   "keywords": [
     "esp32",
