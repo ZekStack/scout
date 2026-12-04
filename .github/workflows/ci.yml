@@ -17,7 +17,8 @@ env:
   ARDUINO_NETWORK_CONNECTION_TIMEOUT: 240s
   ESP32_CORE_VERSION: 3.3.9
   PIOARDUINO_PLATFORM_URL: https://github.com/pioarduino/platform-espressif32/releases/download/55.03.39/platform-espressif32.zip
-  PIOARDUINO_HYBRID_PLATFORM_URL: https://github.com/pioarduino/platform-espressif32/releases/download/stable/platform-espressif32.zip
+  # Strata v0.1.4 requires MALLOC_CAP_EXEC, available in this ESP-IDF 5.5 release.
+  PIOARDUINO_HYBRID_PLATFORM_URL: https://github.com/pioarduino/platform-espressif32/releases/download/55.03.312/platform-espressif32.zip
   PIOARDUINO_PLATFORM_VERSION: 55.03.39
   PIOARDUINO_VERSION: 6.1.19
   PIOARDUINO_HYBRID_VERSION: 6.2.0
