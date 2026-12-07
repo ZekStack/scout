@@ -10,6 +10,10 @@ Scout discovers devices on directly connected IPv4 networks, keeps a bounded MAC
 [![Release](https://img.shields.io/github/v/release/ZekStack/scout?sort=semver)](https://github.com/ZekStack/scout/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE.md)
 
+## What's new in v0.2.1
+
+Scout reuses one nonblocking IPv4 ICMP socket during a scan, avoiding the task and socket churn of creating an ESP-IDF ping session for each target.
+
 ## Why use Scout?
 
 - **Flexible execution** - run Scout from its own background FreeRTOS task or drive the same scheduler from an application-owned task.
@@ -53,6 +57,8 @@ build_unflags =
 ```
 
 Scout pins Strata `v0.1.4` for the ESP-IDF/ESP32-P4 platform-detection compatibility fix.
+
+For hybrid Arduino + ESP-IDF builds on ESP32-P4, CI uses PIOArduino Core `6.2.0` and ESP32 platform `55.03.312`. The hybrid smoke test uses `framework = arduino, espidf` and pins Strata `v0.1.4`.
 
 ### Arduino IDE
 
