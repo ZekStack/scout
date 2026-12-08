@@ -155,7 +155,8 @@ jobs:
           project-type: library
 
   build-examples:
-    runs-on: [self-hosted, zekstack-ci]
+    # Install each board's toolchain on a fresh VM with its own disk space.
+    runs-on: ubuntu-24.04
     needs: [metadata, source-audit, host-tests]
     strategy:
       fail-fast: false
