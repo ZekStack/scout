@@ -199,7 +199,7 @@ jobs:
           done
 
   build-hybrid-p4:
-    runs-on: [self-hosted, zekstack-ci]
+    runs-on: ubuntu-24.04
     needs: build-examples
     steps:
       - name: Checkout
@@ -266,7 +266,7 @@ jobs:
           pio run --project-dir "$project_dir" -e esp32-p4-evboard
 
   arduino-cli:
-    runs-on: [self-hosted, zekstack-ci]
+    runs-on: ubuntu-24.04
     needs: build-hybrid-p4
     strategy:
       fail-fast: false
