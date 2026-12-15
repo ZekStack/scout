@@ -18,6 +18,7 @@ inline Region regionOf(const void *pointer) {
 namespace TestHooks {
 inline std::function<void()> allocation;
 inline std::function<void()> resetTask;
+inline std::function<bool(Placement)> allowUnique;
 }
 template <typename T> T *allocateArray(size_t count, Placement) {
 	if (TestHooks::allocation) {
@@ -30,7 +31,8 @@ template <typename T> using UniquePtr = std::unique_ptr<T>;
 template <typename T> T *create(Placement) {
 	return new (std::nothrow) T();
 }
-template <typename T> UniquePtr<T> makeUnique(Placement) {
+template <typename T> UniquePtr<T> makeUnique(Placement placement) {
+	if (TestHooks::allowUnique && !TestHooks::allowUnique(placement)) return {};
 	return UniquePtr<T>(new (std::nothrow) T());
 }
 } // namespace Strata
