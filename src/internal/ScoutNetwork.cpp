@@ -1,15 +1,22 @@
 #include "ScoutNetwork.h"
+#include "ScoutArpTransport.h"
 
 #include <algorithm>
 #include <cstring>
 
 #include <esp_netif.h>
 #include <esp_netif_net_stack.h>
+#include <esp_timer.h>
 
 extern "C" {
 #include <lwip/etharp.h>
 #include <lwip/netif.h>
+#include <lwip/prot/iana.h>
+#include <netif/ethernet.h>
 }
+
+// Resolved by GNU ld only when the application opts in to wrapping etharp_input.
+extern "C" void __real_etharp_input(pbuf *, netif *) __attribute__((weak));
 
 namespace scout_internal {
 namespace {
@@ -75,6 +82,116 @@ bool isEligible(struct netif *netif) {
 		return false;
 	}
 	return true;
+}
+
+// Only lwIP's TCP/IP context touches this owner. Swapping the two PSRAM
+// inboxes transfers complete batches without retaining pbuf or application pointers.
+Strata::UniquePtr<ArpInbox> incoming;
+
+esp_err_t attachTcpip(void *context) {
+	if (incoming)
+		return ESP_ERR_INVALID_STATE;
+	incoming.swap(*static_cast<Strata::UniquePtr<ArpInbox> *>(context));
+	return ESP_OK;
+}
+
+esp_err_t detachTcpip(void *context) {
+	incoming.swap(*static_cast<Strata::UniquePtr<ArpInbox> *>(context));
+	return ESP_OK;
+}
+
+bool onLink(netif *iface, const ip4_addr_t &address) {
+	return isEligible(iface) && iface->hwaddr_len == 6 && !ip4_addr_isany_val(address) &&
+	       !ip4_addr_ismulticast(&address) && !ip4_addr_isbroadcast(&address, iface) &&
+	       !ip4_addr_isloopback(&address) && !ip4_addr_eq(&address, netif_ip4_addr(iface)) &&
+	       ip4_addr_netcmp(&address, netif_ip4_addr(iface), netif_ip4_netmask(iface));
+}
+
+void observe(const pbuf *packet, netif *iface) {
+	if (!incoming || !packet || packet->len < SIZEOF_ETHARP_HDR)
+		return;
+	const auto &header = *static_cast<const etharp_hdr *>(packet->payload);
+	if (header.hwtype != PP_HTONS(LWIP_IANA_HWTYPE_ETHERNET) ||
+	    header.proto != PP_HTONS(ETHTYPE_IP) || header.hwlen != 6 || header.protolen != 4 ||
+	    (header.opcode != PP_HTONS(ARP_REQUEST) && header.opcode != PP_HTONS(ARP_REPLY)))
+		return;
+	ip4_addr_t sender{};
+	IPADDR_WORDALIGNED_COPY_TO_IP4_ADDR_T(&sender, &header.sipaddr);
+	const auto *mac = header.shwaddr.addr;
+	if (!onLink(iface, sender) || (mac[0] & 1u) || std::memcmp(mac, iface->hwaddr, 6) == 0 ||
+	    std::memcmp(mac, ethzero.addr, 6) == 0)
+		return;
+	const bool reply = header.opcode == PP_HTONS(ARP_REPLY);
+	if (reply && (std::memcmp(&header.dipaddr, netif_ip4_addr(iface), 4) != 0 ||
+	              std::memcmp(header.dhwaddr.addr, iface->hwaddr, 6) != 0))
+		return;
+
+	if (incoming->count == incoming->observations.size()) {
+		incoming->overflow = true;
+		return;
+	}
+	auto &sample = incoming->observations[incoming->count++];
+	sample.atMs = static_cast<uint64_t>(esp_timer_get_time()) / 1000u;
+	sample.sender.ipv4.value = sender.addr;
+	sample.sender.localIp.value = netif_ip4_addr(iface)->addr;
+	sample.sender.interfaceIndex = netif_get_index(iface);
+	std::memcpy(sample.sender.mac.bytes, mac, 6);
+	sample.directedReply = reply;
+}
+
+// Wi-Fi APs can buffer unicast frames for sleeping stations while suppressing
+// broadcasts. Use the same ARP request format as lwIP's unicast cache refresh,
+// and propagate the link driver's actual send result to the monitor.
+bool sendProbe(netif *iface, const ArpProbe &probe, const ip4_addr_t &address) {
+	auto *packet = pbuf_alloc(PBUF_LINK, SIZEOF_ETHARP_HDR, PBUF_RAM);
+	if (!packet)
+		return false;
+	auto &header = *static_cast<etharp_hdr *>(packet->payload);
+	header.hwtype = PP_HTONS(LWIP_IANA_HWTYPE_ETHERNET);
+	header.proto = PP_HTONS(ETHTYPE_IP);
+	header.hwlen = 6;
+	header.protolen = 4;
+	header.opcode = PP_HTONS(ARP_REQUEST);
+	std::memcpy(header.shwaddr.addr, iface->hwaddr, 6);
+	header.dhwaddr = ethzero;
+	IPADDR_WORDALIGNED_COPY_FROM_IP4_ADDR_T(&header.sipaddr, netif_ip4_addr(iface));
+	IPADDR_WORDALIGNED_COPY_FROM_IP4_ADDR_T(&header.dipaddr, &address);
+	eth_addr destination{};
+	std::memcpy(destination.addr, probe.target.mac.bytes, 6);
+	const auto *dst = probe.broadcast || ip4_addr_islinklocal(netif_ip4_addr(iface)) ? &ethbroadcast
+	                                                                                 : &destination;
+	const err_t status = ethernet_output(iface, packet, &header.shwaddr, dst, ETHTYPE_ARP);
+	pbuf_free(packet);
+	return status == ERR_OK;
+}
+
+esp_err_t exchangeTcpip(void *context) {
+	auto &batch = *static_cast<ArpExchange *>(context);
+	if (!incoming)
+		return ESP_ERR_INVALID_STATE;
+	batch.inbox->count = 0;
+	batch.inbox->overflow = false;
+	incoming.swap(batch.inbox);
+	for (size_t i = 0; i < batch.count; ++i) {
+		auto &probe = batch.probes[i];
+		const auto &target = probe.target;
+		auto *iface = findNetif(target.interfaceIndex);
+		const ip4_addr_t address{target.ipv4.value};
+		probe.sent = onLink(iface, address) &&
+		             netif_ip4_addr(iface)->addr == target.localIp.value &&
+		             sendProbe(iface, probe, address);
+		if (!probe.sent || !probe.checkGateway)
+			continue;
+		const auto *gateway = netif_ip4_gw(iface);
+		if (!onLink(iface, *gateway) || gateway->addr == address.addr)
+			continue;
+		// At most one extra gateway request per interface in this batch.
+		(void)etharp_request(iface, gateway);
+		for (size_t j = i + 1; j < batch.count; ++j)
+			if (batch.probes[j].target.interfaceIndex == target.interfaceIndex)
+				batch.probes[j].checkGateway = false;
+	}
+	return ESP_OK;
 }
 
 esp_err_t collectInterfacesTcpip(void *rawContext) {
@@ -250,4 +367,27 @@ size_t recommendedArpBatchSize(size_t requested) {
 	return std::max<size_t>(1, std::min(requested, tableSize));
 }
 
+ScoutStatus attachArpInbox(Strata::UniquePtr<ArpInbox> &inbox) {
+	if (!__real_etharp_input)
+		return ScoutStatus::InvalidConfig;
+	const auto result = esp_netif_tcpip_exec(attachTcpip, &inbox);
+	if (result == ESP_ERR_INVALID_STATE)
+		return ScoutStatus::Busy;
+	return result == ESP_OK ? ScoutStatus::Ok : ScoutStatus::NetworkUnavailable;
+}
+
+ScoutStatus detachArpInbox(Strata::UniquePtr<ArpInbox> &inbox) {
+	return esp_netif_tcpip_exec(detachTcpip, &inbox) == ESP_OK ? ScoutStatus::Ok
+	                                                           : ScoutStatus::NetworkUnavailable;
+}
+
+bool exchangeArp(ArpExchange &batch) {
+	return esp_netif_tcpip_exec(exchangeTcpip, &batch) == ESP_OK;
+}
+
 } // namespace scout_internal
+
+extern "C" void __wrap_etharp_input(pbuf *packet, netif *iface) {
+	scout_internal::observe(packet, iface);
+	__real_etharp_input(packet, iface);
+}

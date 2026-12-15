@@ -1,6 +1,6 @@
 # Scout
 
-> Current version: **v0.2.1**; required Strata release **v0.1.4**.
+> Current version: **v0.3.0**; required Strata release **v0.1.4**.
 
 Scout is a continuous local-network discovery and observation library for ESP32.
 
@@ -10,9 +10,12 @@ Scout discovers devices on directly connected IPv4 networks, keeps a bounded MAC
 [![Release](https://img.shields.io/github/v/release/ZekStack/scout?sort=semver)](https://github.com/ZekStack/scout/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE.md)
 
-## What's new in v0.2.1
+## What's new in v0.3.0
 
-Scout reuses one nonblocking IPv4 ICMP socket during a scan, avoiding the task and socket churn of creating an ESP-IDF ping session for each target.
+The optional [targeted ARP monitor](docs/discovery.md#targeted-arp-monitor)
+observes incoming ARP traffic and probes selected endpoints independently of
+subnet sweeps. It reports confirmations, missed response windows and recent
+peer replies. Applications choose their own departure thresholds.
 
 ## Why use Scout?
 
@@ -30,7 +33,7 @@ Scout reuses one nonblocking IPv4 ICMP socket during a scan, avoiding the task a
 
 ## Install
 
-Scout `0.2.1` requires Strata `v0.1.4`, C++20, and Arduino ESP32 core `3.3.9`. PlatformIO builds use the pinned PIOArduino platform below.
+Scout `0.3.0` requires Strata `v0.1.4`, C++20, and Arduino ESP32 core `3.3.9`. PlatformIO builds use the pinned PIOArduino platform below.
 
 ### PlatformIO
 
@@ -47,7 +50,7 @@ board = esp32dev
 framework = arduino
 
 lib_deps =
-  https://github.com/ZekStack/scout.git#v0.2.1
+  https://github.com/ZekStack/scout.git#v0.3.0
   https://github.com/ZekStack/strata.git#v0.1.4
 
 build_flags =
@@ -360,7 +363,7 @@ CI runs the host suite with address and undefined-behavior sanitizers before the
 | Memory policy | `PreferExternal` by default for Scout-owned movable storage and task stack |
 | Dependencies  | Strata `v0.1.4` compatibility fix                                          |
 | Exceptions    | Not used for Scout public error handling                                   |
-| Status        | `0.2.1`                                                                    |
+| Status        | `0.3.0`                                                                    |
 
 ## License
 

@@ -49,3 +49,9 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
 
 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
   "${BUILD_DIR}/scout-provider-tests"
+
+"${CXX}" -I"${ROOT_DIR}/tests/host/arp_stubs" -I"${ROOT_DIR}/tests/host/runtime_stubs" \
+  "${CXX_FLAGS[@]}" "${ROOT_DIR}/src/ScoutArpMonitor.cpp" \
+  "${ROOT_DIR}/tests/host/test_scout_arp_monitor.cpp" -o "${BUILD_DIR}/scout-arp-monitor-tests"
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
+  "${BUILD_DIR}/scout-arp-monitor-tests"

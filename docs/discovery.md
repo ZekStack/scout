@@ -81,3 +81,67 @@ Consumers that need a coherent registry view should use `snapshotDevices()` inst
 `deviceCount()` with repeated `deviceAt()` calls. The snapshot copies the compact registry,
 coverage state and topology generation while holding one registry lock, so device expiration or
 compaction cannot produce a mixed-generation enumeration.
+
+## Targeted ARP monitor
+
+Use `ScoutArpMonitor` when selected devices need a faster observation cadence
+than a subnet sweep. This optional companion runs independently of discovery
+and enrichment. It creates no task, performs no flash writes and leaves the
+discovery registry unchanged. A cache entry can seed a destination. Only live
+traffic or a caller-supplied positive confirmation refreshes the watch.
+
+Link the application ELF with `-Wl,--wrap=etharp_input`. This requires an lwIP
+build in which Ethernet input calls the external `etharp_input` symbol.
+Prelinked or inlined stacks may bypass the hook. Check the ELF call path on
+each target. Without the linker option, normal Scout operation is unchanged
+and monitor initialization returns `InvalidConfig`.
+
+~~~cpp
+#include <ScoutArpMonitor.h>
+
+ScoutArpMonitor monitor;
+ScoutArpWatch watch;
+
+// Once, after network initialization. Save all MAC aliases of this subject.
+ScoutResult start(const ScoutMacAddress &mac, const ScoutEndpoint &endpoint,
+                  ScoutIpv4Address localIp) {
+    watch.addAlias(mac);
+    watch.seed({mac, endpoint.ipv4, localIp, endpoint.interfaceIndex});
+    watch.confirm(endpoint.lastConfirmedAtMs);
+    return monitor.init(Strata::Placement::PreferExternal);
+}
+
+// From one serialized worker every ScoutArpMonitor::PollIntervalMs.
+ScoutResult poll() {
+    return monitor.process(std::span<ScoutArpWatch>(&watch, 1));
+}
+~~~
+
+All IPv4 values use network byte order. A watch with only aliases can learn an
+address from the wire. Seed changes reset probe history. Supply newer trusted
+timestamps from the registry via `confirm()` using the ESP timer millisecond
+clock. Give each MAC alias to one watch only. Explicit aliases take precedence
+over learned addresses. Pass the same watches between calls. Place larger
+arrays in external memory and avoid concurrent mutation.
+
+Read `watch.evidence()` after processing. `lastConfirmedAtMs` is monotonic.
+A directed reply arms response tracking on that MAC, IPv4 and link.
+`unansweredProbes` counts whole missed response windows. `peerReplied`
+indicates recent independent reachability during retries on the same link.
+Call `resetProbes()` when coverage is lost or the application has acted on
+the evidence. This retains the address and requires another directed reply.
+
+The monitor sends up to eight due probes per 125 ms pass in rotation.
+Healthy targets use directed requests every two seconds. Retries mix
+unicast and broadcast delivery at one-second intervals. A missing peer
+reply can trigger one extra gateway request per affected link per pass.
+A failed send, stalled caller or receive overflow cancels missed windows.
+On `BufferTooSmall` the monitor still processes any fresh samples it kept.
+
+There is one receive hook per lwIP stack. A second owner gets `Busy`.
+Serialize initialization, processing and teardown. Call `deinit()` before
+stopping ESP-NETIF. The monitor allocates its scheduler and two 64-sample
+inboxes through Strata on initialization. The TCP/IP thread swaps inbox
+ownership and forwards every input packet to lwIP. No packet pointers escape.
+If teardown dispatch fails, the TCP/IP thread retains its own inbox safely
+and the owner can retry teardown.
