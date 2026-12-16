@@ -14,17 +14,22 @@ uint64_t nowMs() {
 bool validMac(const ScoutMacAddress &mac) {
 	return mac.valid() && !(mac.bytes[0] & 1U);
 }
+bool validTarget(const ScoutArpTarget &target) {
+	return validMac(target.mac) && target.ipv4.valid() && target.localIp.valid() &&
+	       target.ipv4 != target.localIp && target.interfaceIndex;
+}
 } // namespace
 
 struct ScoutArpMonitorImpl {
 	scout_internal::ArpExchange batch{};
 	size_t cursor = 0;
+	size_t alternateCursor = 0;
 	uint64_t lastPassAtMs = 0;
 };
 
 bool ScoutArpWatch::hasAlias(const ScoutMacAddress &mac) const {
 	for (size_t i = 0; i < _aliasCount; ++i)
-		if (_aliases[i] == mac)
+		if (_aliases[i].mac == mac)
 			return true;
 	return false;
 }
@@ -36,14 +41,26 @@ bool ScoutArpWatch::addAlias(const ScoutMacAddress &mac) {
 		return true;
 	if (_aliasCount == _aliases.size())
 		return false;
-	_aliases[_aliasCount++] = mac;
+	_aliases[_aliasCount++].mac = mac;
 	return true;
 }
 
-bool ScoutArpWatch::seed(const ScoutArpTarget &target) {
-	if (!validMac(target.mac) || !target.ipv4.valid() || !target.localIp.valid() ||
-	    target.ipv4 == target.localIp || !target.interfaceIndex)
+bool ScoutArpWatch::remember(const ScoutArpTarget &target) {
+	if (!validTarget(target))
 		return false;
+	for (size_t i = 0; i < _aliasCount; ++i) {
+		if (_aliases[i].mac == target.mac) {
+			_aliases[i] = target;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool ScoutArpWatch::seed(const ScoutArpTarget &target) {
+	if (!validTarget(target))
+		return false;
+	(void)remember(target);
 	if (_evidence.target == target)
 		return true;
 	_evidence.target = target;
@@ -139,6 +156,39 @@ ScoutResult ScoutArpMonitor::process(std::span<ScoutArpWatch> watches) {
 		};
 	}
 
+	// While the primary is silent, rotate through other verified MACs.
+	// These probes can only produce positive evidence. They never count
+	// towards missed response windows on the primary.
+	batch.alternateCount = 0;
+	for (size_t n = 0; n < watches.size() && batch.alternateCount < batch.alternates.size(); ++n) {
+		_impl->alternateCursor %= watches.size();
+		const size_t index = _impl->alternateCursor++;
+		auto &watch = watches[index];
+		const auto &e = watch._evidence;
+		if (watch._aliasCount < 2 ||
+		    (e.lastConfirmedAtMs && now >= e.lastConfirmedAtMs &&
+		     now - e.lastConfirmedAtMs < ProbeIntervalMs + ResponseWindowMs) ||
+		    (watch._lastAlternateAtMs && now >= watch._lastAlternateAtMs &&
+		     now - watch._lastAlternateAtMs < ResponseWindowMs))
+			continue;
+		for (size_t j = 0; j < watch._aliasCount; ++j) {
+			if (watch._aliasCursor >= watch._aliasCount) {
+				watch._aliasCursor = 0;
+				watch._alternateBroadcast = !watch._alternateBroadcast;
+			}
+			const auto &target = watch._aliases[watch._aliasCursor++];
+			if (!target.ipv4.valid() || target.mac == e.target.mac)
+				continue;
+			batch.alternates[batch.alternateCount++] = {
+			    .target = target,
+			    .watchIndex = index,
+			    .broadcast = watch._alternateBroadcast,
+			};
+			watch._lastAlternateAtMs = now;
+			break;
+		}
+	}
+
 	if (!scout_internal::exchangeArp(batch)) {
 		for (auto &watch : watches)
 			watch.cancelAttempts();
@@ -163,6 +213,11 @@ ScoutResult ScoutArpMonitor::process(std::span<ScoutArpWatch> watches) {
 		for (auto &watch : watches) {
 			auto &e = watch._evidence;
 			if (explicitMatch ? watch.hasAlias(sender.mac) : e.target.mac == sender.mac) {
+				if (sample.addressProbe) {
+					if (!e.directedReplySeen && sample.atMs > e.lastConfirmedAtMs)
+						(void)watch.seed(sender);
+					continue;
+				}
 				if (sample.atMs < e.lastConfirmedAtMs || !watch.seed(sender))
 					continue;
 				watch.confirm(sample.atMs);

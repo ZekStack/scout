@@ -145,3 +145,21 @@ inboxes through Strata on initialization. The TCP/IP thread swaps inbox
 ownership and forwards every input packet to lwIP. No packet pointers escape.
 If teardown dispatch fails, the TCP/IP thread retains its own inbox safely
 and the owner can retry teardown.
+
+For a device with multiple verified MACs, call `addAlias()` for each one and
+`remember()` with each additional destination. An address hint alone never
+changes presence. After three seconds without confirmation Scout also checks
+one alternate per second per watch, rotating between known destinations.
+These checks have their own eight-probe budget per pass and never count as
+misses. A live response makes the returning address the primary target.
+
+`scoutLocalPeer(local, remote, out)` looks up the directly connected peer of
+a local IPv4 connection for explicit enrollment. Supply the actual socket
+addresses. Forwarded addresses and proxy connections are unsuitable. The
+lookup excludes the gateway and requires an on-link mapping on a unique
+local interface. It returns an address hint only, without confirming presence.
+
+While a watch is unarmed, an RFC 5227 probe from a known MAC can suggest
+a new DHCP destination before the next sweep. The proposed address cannot
+replace an armed target or confirm arrival. A subsequent live observation
+is still required.

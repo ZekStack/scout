@@ -7,6 +7,7 @@ struct ArpObservation {
 	uint64_t atMs = 0;
 	ScoutArpTarget sender{};
 	bool directedReply = false;
+	bool addressProbe = false;
 };
 
 struct ArpInbox {
@@ -27,6 +28,9 @@ struct ArpExchange {
 	Strata::UniquePtr<ArpInbox> inbox;
 	std::array<ArpProbe, ScoutArpMonitor::MaxProbesPerPass> probes{};
 	size_t count = 0;
+	// Separate budget so secondary addresses cannot delay primary deadlines.
+	std::array<ArpProbe, ScoutArpMonitor::MaxProbesPerPass> alternates{};
+	size_t alternateCount = 0;
 };
 
 ScoutStatus attachArpInbox(Strata::UniquePtr<ArpInbox> &inbox);

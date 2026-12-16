@@ -117,6 +117,11 @@ void observe(const pbuf *packet, netif *iface) {
 		return;
 	ip4_addr_t sender{};
 	IPADDR_WORDALIGNED_COPY_TO_IP4_ADDR_T(&sender, &header.sipaddr);
+	// RFC 5227 probes precede assignment. Use the proposed address as a
+	// destination hint only, never as proof that the sender owns it.
+	const bool addressProbe = ip4_addr_isany_val(sender) && header.opcode == PP_HTONS(ARP_REQUEST);
+	if (addressProbe)
+		IPADDR_WORDALIGNED_COPY_TO_IP4_ADDR_T(&sender, &header.dipaddr);
 	const auto *mac = header.shwaddr.addr;
 	if (!onLink(iface, sender) || (mac[0] & 1u) || std::memcmp(mac, iface->hwaddr, 6) == 0 ||
 	    std::memcmp(mac, ethzero.addr, 6) == 0)
@@ -137,6 +142,7 @@ void observe(const pbuf *packet, netif *iface) {
 	sample.sender.interfaceIndex = netif_get_index(iface);
 	std::memcpy(sample.sender.mac.bytes, mac, 6);
 	sample.directedReply = reply;
+	sample.addressProbe = addressProbe;
 }
 
 // Wi-Fi APs can buffer unicast frames for sleeping stations while suppressing
@@ -165,6 +171,12 @@ bool sendProbe(netif *iface, const ArpProbe &probe, const ip4_addr_t &address) {
 	return status == ERR_OK;
 }
 
+bool sendOnLink(ArpProbe &probe, netif *iface) {
+	const ip4_addr_t address{probe.target.ipv4.value};
+	return onLink(iface, address) && netif_ip4_addr(iface)->addr == probe.target.localIp.value &&
+	       sendProbe(iface, probe, address);
+}
+
 esp_err_t exchangeTcpip(void *context) {
 	auto &batch = *static_cast<ArpExchange *>(context);
 	if (!incoming)
@@ -177,9 +189,7 @@ esp_err_t exchangeTcpip(void *context) {
 		const auto &target = probe.target;
 		auto *iface = findNetif(target.interfaceIndex);
 		const ip4_addr_t address{target.ipv4.value};
-		probe.sent = onLink(iface, address) &&
-		             netif_ip4_addr(iface)->addr == target.localIp.value &&
-		             sendProbe(iface, probe, address);
+		probe.sent = sendOnLink(probe, iface);
 		if (!probe.sent || !probe.checkGateway)
 			continue;
 		const auto *gateway = netif_ip4_gw(iface);
@@ -191,7 +201,33 @@ esp_err_t exchangeTcpip(void *context) {
 			if (batch.probes[j].target.interfaceIndex == target.interfaceIndex)
 				batch.probes[j].checkGateway = false;
 	}
+	for (size_t i = 0; i < batch.alternateCount; ++i) {
+		auto &probe = batch.alternates[i];
+		probe.sent = sendOnLink(probe, findNetif(probe.target.interfaceIndex));
+	}
 	return ESP_OK;
+}
+
+esp_err_t resolvePeerTcpip(void *context) {
+	auto &target = *static_cast<ScoutArpTarget *>(context);
+	const ip4_addr_t address{target.ipv4.value};
+	esp_netif_t *network = nullptr;
+	while ((network = esp_netif_next_unsafe(network)) != nullptr) {
+		auto *iface = static_cast<struct netif *>(esp_netif_get_netif_impl(network));
+		if (!onLink(iface, address) || netif_ip4_addr(iface)->addr != target.localIp.value)
+			continue;
+		if (target.interfaceIndex || netif_ip4_gw(iface)->addr == address.addr)
+			return ESP_ERR_INVALID_STATE;
+		struct eth_addr *mac = nullptr;
+		const ip4_addr_t *cached = nullptr;
+		if (etharp_find_addr(iface, &address, &mac, &cached) < 0 || !mac || !cached ||
+		    cached->addr != address.addr || (mac->addr[0] & 1u) ||
+		    std::memcmp(mac->addr, iface->hwaddr, 6) == 0)
+			return ESP_ERR_NOT_FOUND;
+		std::memcpy(target.mac.bytes, mac->addr, 6);
+		target.interfaceIndex = netif_get_index(iface);
+	}
+	return target.interfaceIndex && target.mac.valid() ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 esp_err_t collectInterfacesTcpip(void *rawContext) {
@@ -390,4 +426,13 @@ bool exchangeArp(ArpExchange &batch) {
 extern "C" void __wrap_etharp_input(pbuf *packet, netif *iface) {
 	scout_internal::observe(packet, iface);
 	__real_etharp_input(packet, iface);
+}
+
+bool scoutLocalPeer(ScoutIpv4Address local, ScoutIpv4Address remote, ScoutArpTarget &out) {
+	out = {};
+	ScoutArpTarget target{.ipv4 = remote, .localIp = local};
+	if (esp_netif_tcpip_exec(&scout_internal::resolvePeerTcpip, &target) != ESP_OK)
+		return false;
+	out = target;
+	return true;
 }
