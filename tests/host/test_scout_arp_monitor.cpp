@@ -13,6 +13,8 @@ bool sendOk = true;
 bool broadcast = false;
 bool gateway = false;
 size_t sent = 0;
+size_t alternateSent = 0;
+ScoutArpTarget alternateTarget{};
 constexpr ScoutArpTarget phone{{{0x82, 1, 2, 3, 4, 5}}, {42}, {10}, 1};
 constexpr ScoutArpTarget router{{{0x02, 0, 0, 0, 0, 1}}, {1}, {10}, 1};
 
@@ -39,6 +41,11 @@ bool exchangeArp(ArpExchange &batch) {
 	batch.inbox->overflow = false;
 	batch.inbox.swap(rx);
 	assert(batch.count <= ScoutArpMonitor::MaxProbesPerPass);
+	assert(batch.alternateCount <= ScoutArpMonitor::MaxProbesPerPass);
+	for (size_t i = 0; i < batch.alternateCount; ++i) {
+		++alternateSent;
+		alternateTarget = batch.alternates[i].target;
+	}
 	for (size_t i = 0; i < batch.count; ++i) {
 		auto &probe = batch.probes[i];
 		++sent;
@@ -148,6 +155,47 @@ int main() {
 	}
 	watch.resetProbes();
 	assert(!e.directedReplySeen && e.target == moved);
+	// A second Wi-Fi profile can return silently after the original profile
+	// expires. Keep both probe destinations, but require a real matching reply.
+	auto other = phone;
+	other.mac.bytes[5] = 12;
+	assert(!watch.remember(other));
+	assert(watch.addAlias(other.mac) && watch.remember(other));
+	assert(e.target == moved);
+	const auto previous = e.lastConfirmedAtMs;
+	for (size_t i = 0; i < 240; ++i)
+		tick(125);
+	assert(alternateSent && alternateTarget == other && e.lastConfirmedAtMs == previous);
+	auto stranger = other;
+	stranger.mac.bytes[5] = 15;
+	receive(stranger);
+	tick(125);
+	assert(e.target == moved && e.lastConfirmedAtMs == previous);
+	receive(other);
+	tick(125);
+	assert(e.target == other && e.directedReplySeen && !e.unansweredProbes);
+	const auto resumed = e.lastConfirmedAtMs;
+	tick(2000);
+	tick(1000);
+	assert(e.lastConfirmedAtMs == resumed && alternateTarget == moved);
+	receive(moved);
+	tick(125);
+	assert(e.target == moved && !e.unansweredProbes && e.lastConfirmedAtMs > resumed);
+	// A duplicate-address check cannot steal a live target or confirm arrival.
+	auto proposed = moved;
+	proposed.ipv4.value = 89;
+	const auto last = e.lastConfirmedAtMs;
+	rx->observations[rx->count++] = {arpNowMs, proposed, false, true};
+	tick(125);
+	assert(e.target == moved && e.lastConfirmedAtMs == last);
+	watch.resetProbes();
+	rx->observations[rx->count++] = {arpNowMs, proposed, false, true};
+	tick(125);
+	assert(e.target == proposed && e.lastConfirmedAtMs == last && !e.directedReplySeen);
+	tick(125);
+	receive(proposed);
+	tick(125);
+	assert(e.target == proposed && e.lastConfirmedAtMs > last && e.directedReplySeen);
 	assert(monitor.deinit() && !rx);
 	assert(second.init() && second.deinit());
 	assert(monitor.init());

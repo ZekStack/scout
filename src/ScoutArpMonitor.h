@@ -14,6 +14,10 @@ struct ScoutArpTarget {
 	bool operator==(const ScoutArpTarget &) const = default;
 };
 
+// Resolve a direct local TCP peer for explicit enrollment. The mapping is a
+// destination hint only. It must never be treated as presence evidence.
+bool scoutLocalPeer(ScoutIpv4Address local, ScoutIpv4Address remote, ScoutArpTarget &out);
+
 struct ScoutArpEvidence {
 	ScoutArpTarget target{};
 	uint64_t lastConfirmedAtMs = 0;
@@ -29,6 +33,9 @@ class ScoutArpWatch {
   public:
 	bool addAlias(const ScoutMacAddress &mac);
 	bool seed(const ScoutArpTarget &target);
+	// Keep an alternate destination for an explicit alias without displacing
+	// the active target or changing its response history.
+	bool remember(const ScoutArpTarget &target);
 	void confirm(uint64_t atMs);
 	// Discard outstanding probes and require another directed reply before
 	// counting misses again. Address hints and positive evidence survive.
@@ -43,11 +50,14 @@ class ScoutArpWatch {
 	void cancelAttempts();
 
 	ScoutArpEvidence _evidence{};
-	std::array<ScoutMacAddress, SCOUT_MAX_IDENTITY_GROUP_MEMBERS> _aliases{};
+	std::array<ScoutArpTarget, SCOUT_MAX_IDENTITY_GROUP_MEMBERS> _aliases{};
+	size_t _aliasCursor = 0;
+	uint64_t _lastAlternateAtMs = 0;
 	size_t _aliasCount = 0;
 	uint64_t _peerAtMs = 0;
 	bool _waiting = false;
 	bool _alternate = false;
+	bool _alternateBroadcast = false;
 };
 
 struct ScoutArpMonitorImpl;
